@@ -36,6 +36,20 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
     result
 }
 
+// The reverse of `unmetafy`. Zsh escapes NUL and everything from 0x83 to 0xa2.
+fn metafy(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if matches!(byte, 0 | 0x83..=0xa2) {
+            result.push(0x83);
+            result.push(byte ^ 32);
+        } else {
+            result.push(byte);
+        }
+    }
+    result
+}
+
 fn read_and_unmetafy(path: &Path) -> String {
     let mut f =
         File::open(path).unwrap_or_else(|_| panic!("McFly error: {:?} file not found", path));
@@ -188,6 +202,17 @@ pub fn last_history_line(path: &Path, history_format: HistoryFormat) -> Option<S
         .map(|s| s.command.trim().to_string())
 }
 
+fn write_lines(path: &Path, history_format: HistoryFormat, lines: &[String]) {
+    let contents = lines.join("\n").into_bytes();
+    let contents = match history_format {
+        HistoryFormat::Zsh { .. } => metafy(&contents),
+        HistoryFormat::Bash | HistoryFormat::Fish => contents,
+    };
+
+    fs::write(path, contents)
+        .unwrap_or_else(|_| panic!("McFly error: Unable to update {:?}", path));
+}
+
 pub fn delete_last_history_entry_if_search(
     path: &Path,
     history_format: HistoryFormat,
@@ -226,8 +251,7 @@ pub fn delete_last_history_entry_if_search(
         .chain(Some(String::new()))
         .collect::<Vec<String>>();
 
-    fs::write(path, lines.join("\n"))
-        .unwrap_or_else(|_| panic!("McFly error: Unable to update {:?}", path));
+    write_lines(path, history_format, &lines);
 }
 
 pub fn delete_lines(path: &Path, history_format: HistoryFormat, command: &str) {
@@ -243,8 +267,7 @@ pub fn delete_lines(path: &Path, history_format: HistoryFormat, command: &str) {
         .chain(Some(String::new()))
         .collect::<Vec<String>>();
 
-    fs::write(path, lines.join("\n"))
-        .unwrap_or_else(|_| panic!("McFly error: Unable to update {:?}", path));
+    write_lines(path, history_format, &lines);
 }
 
 pub fn append_history_entry(command: &HistoryCommand, path: &Path, debug: bool) {
@@ -268,7 +291,26 @@ pub fn append_history_entry(command: &HistoryCommand, path: &Path, debug: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::{has_leading_timestamp, unmetafy};
+    use super::{
+        delete_last_history_entry_if_search, delete_lines, has_leading_timestamp, metafy, unmetafy,
+    };
+    use crate::settings::HistoryFormat;
+    use std::env;
+    use std::fs;
+    use std::path::Path;
+
+    const ZSH: HistoryFormat = HistoryFormat::Zsh {
+        extended_history: false,
+    };
+
+    fn rewrite(name: &str, contents: &[u8], action: impl FnOnce(&Path)) -> Vec<u8> {
+        let path = env::temp_dir().join(format!("mcfly-test-{}-{name}", std::process::id()));
+        fs::write(&path, contents).unwrap();
+        action(&path);
+        let result = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        result
+    }
 
     #[test]
     fn has_leading_timestamp_works() {
@@ -311,5 +353,39 @@ mod tests {
     #[test]
     fn unmetafy_keeps_a_trailing_meta_char() {
         assert_eq!(unmetafy(b"echo \x83"), b"echo \x83");
+    }
+    #[test]
+    fn metafy_reverses_unmetafy() {
+        let every_byte: Vec<u8> = (0..=255).collect();
+        assert_eq!(unmetafy(&metafy(&every_byte)), every_byte);
+        assert_eq!(
+            metafy("echo \u{4f60}!".as_bytes()),
+            b"echo \xe4\xbd\x83\x80!"
+        );
+    }
+
+    #[test]
+    fn delete_lines_keeps_zsh_encoding() {
+        // U+0443 is d1 83 in UTF-8, and zsh writes the 83 as 83 a3.
+        let result = rewrite("delete-zsh", b"echo \xd1\x83\xa3\nls\npwd\n", |path| {
+            delete_lines(path, ZSH, "ls");
+        });
+        assert_eq!(result, b"echo \xd1\x83\xa3\npwd\n");
+    }
+
+    #[test]
+    fn delete_last_search_keeps_zsh_encoding() {
+        let result = rewrite("search-zsh", b"echo \xd1\x83\xa3\n#mcfly: foo\n", |path| {
+            delete_last_history_entry_if_search(path, ZSH, false);
+        });
+        assert_eq!(result, b"echo \xd1\x83\xa3\n");
+    }
+
+    #[test]
+    fn delete_lines_leaves_bash_encoding_alone() {
+        let result = rewrite("delete-bash", b"echo \xd1\x83\nls\n", |path| {
+            delete_lines(path, HistoryFormat::Bash, "ls");
+        });
+        assert_eq!(result, b"echo \xd1\x83\n");
     }
 }
